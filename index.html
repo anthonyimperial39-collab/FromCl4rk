@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Yagizz Heart</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; width: 100vw; height: 100vh; }
+  canvas { display: block; }
+  #info {
+    position: fixed; bottom: 18px; width: 100%; text-align: center;
+    color: #ff8fa3; font-family: Georgia, serif; font-size: 11px;
+    letter-spacing: 3px; opacity: 0.5; pointer-events: none; text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+<div id="info">drag to reposition &nbsp;·&nbsp; pinch to zoom</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ── Minimal pan/zoom only (no auto-rotation of heart) ─────────────────────────
+(function(){
+  THREE.OrbitControls = function(camera, el){
+    var self = this;
+    this.target = new THREE.Vector3();
+    this.minDistance = 80; this.maxDistance = 900;
+    this.enableDamping = true; this.dampingFactor = 0.08;
+    var sph = new THREE.Spherical(); var dSph = new THREE.Spherical();
+    var scale = 1;
+    var rStart = new THREE.Vector2(); var rEnd = new THREE.Vector2(); var rDelta = new THREE.Vector2();
+    var ptrs = []; var prevPinch = -1; var drag = false;
+    var off = new THREE.Vector3().subVectors(camera.position, self.target);
+    sph.setFromVector3(off);
+
+    el.addEventListener('pointerdown',function(e){ ptrs.push(e); drag=true; rStart.set(e.clientX,e.clientY); });
+    el.addEventListener('pointermove',function(e){
+      var i=ptrs.findIndex(function(p){return p.pointerId===e.pointerId;}); if(i>-1) ptrs[i]=e;
+      if(ptrs.length===2){
+        var dx=ptrs[0].clientX-ptrs[1].clientX, dy=ptrs[0].clientY-ptrs[1].clientY;
+        var d=Math.sqrt(dx*dx+dy*dy);
+        if(prevPinch>0){scale*=prevPinch/d; scale=Math.max(0.3,Math.min(4,scale));} prevPinch=d; return;
+      }
+      if(!drag) return;
+      rEnd.set(e.clientX,e.clientY); rDelta.subVectors(rEnd,rStart).multiplyScalar(0.45);
+      dSph.theta-=2*Math.PI*rDelta.x/el.clientHeight;
+      dSph.phi  -=2*Math.PI*rDelta.y/el.clientHeight;
+      rStart.copy(rEnd);
+    });
+    el.addEventListener('pointerup',function(e){
+      ptrs=ptrs.filter(function(p){return p.pointerId!==e.pointerId;});
+      if(!ptrs.length){drag=false;prevPinch=-1;}
+    });
+    el.addEventListener('wheel',function(e){
+      e.preventDefault();
+      scale*=e.deltaY<0?0.92:1.08; scale=Math.max(0.3,Math.min(4,scale));
+    },{passive:false});
+
+    this.update=function(){
+      var o2=new THREE.Vector3().subVectors(camera.position,self.target);
+      sph.setFromVector3(o2);
+      sph.theta+=dSph.theta; sph.phi+=dSph.phi;
+      sph.phi=Math.max(0.05,Math.min(Math.PI-0.05,sph.phi));
+      sph.radius*=scale; sph.radius=Math.max(self.minDistance,Math.min(self.maxDistance,sph.radius));
+      if(self.enableDamping){ dSph.theta*=(1-self.dampingFactor); dSph.phi*=(1-self.dampingFactor); scale=1+(scale-1)*(1-self.dampingFactor); }
+      else{ dSph.set(0,0,0); scale=1; }
+      o2.setFromSpherical(sph); camera.position.copy(self.target).add(o2); camera.lookAt(self.target);
+    };
+  };
+})();
+
+// ── Heart parametric (corrected orientation: lobes up, point down) ────────────
+function heartPoint2D(t) {
+  // Standard formula, y negated so lobes are at TOP
+  return {
+    x:  16 * Math.pow(Math.sin(t), 3),
+    y:  13*Math.cos(t) - 5*Math.cos(2*t) - 2*Math.cos(3*t) - Math.cos(4*t)
+  };
+}
+
+// ── Renderer & Scene ──────────────────────────────────────────────────────────
+var renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x000000, 1);
+document.body.appendChild(renderer.domElement);
+
+var scene = new THREE.Scene();
+var camera = new THREE.PerspectiveCamera(50, window.innerWidth/window.innerHeight, 0.1, 5000);
+camera.position.set(0, 0, 340);
+var controls = new THREE.OrbitControls(camera, renderer.domElement);
+
+// ── Text texture ──────────────────────────────────────────────────────────────
+function makeTexture(label, fs) {
+  var c = document.createElement('canvas');
+  var ctx = c.getContext('2d');
+  ctx.font = 'bold '+fs+'px Arial';
+  var tw = Math.ceil(ctx.measureText(label).width)+8;
+  var th = fs + 8;
+  c.width = tw; c.height = th;
+  ctx.font = 'bold '+fs+'px Arial';
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = '#ff4477'; ctx.shadowBlur = 10;
+  ctx.fillStyle = '#ffccd5'; ctx.fillText(label, 4, th/2);
+  ctx.shadowBlur = 3;
+  ctx.fillStyle = '#ffffff'; ctx.fillText(label, 4, th/2);
+  return new THREE.CanvasTexture(c);
+}
+var tex = makeTexture('Yagizz', 13);
+var texAR = tex.image.width / tex.image.height;
+
+// ── Build particles ───────────────────────────────────────────────────────────
+// KEY IDEA:
+// Each particle lives on the 2D heart outline at a fixed (x,y) anchor.
+// Its Z position animates: z = sin(time * speed + phaseOffset) * DEPTH
+// So every word travels continuously from BACK → FRONT → BACK like a wheel.
+// Different particles have different phase offsets so they're spread around the cycle.
+// The HEART SHAPE STAYS FIXED — only the depth/Z of each particle cycles.
+
+var OUTLINE_PTS  = 220;   // particles along the outline
+var SCALE        = 8.8;   // heart size
+var DEPTH        = 65;    // how far back/front particles travel (half-extent)
+var ROTATION_SPEED = 0.55; // how fast the "wheel" spins (radians/sec)
+
+// World-space label size
+var PH = 5.8;
+var PW = PH * texAR;
+
+// Build anchor points on the heart outline
+var anchors = [];
+for (var pi = 0; pi < OUTLINE_PTS; pi++) {
+  var t = (pi / OUTLINE_PTS) * Math.PI * 2;
+  var hp = heartPoint2D(t);
+  // Phase: evenly distributed around the circle so at any moment
+  // particles are spread from back to front uniformly
+  var phase = (pi / OUTLINE_PTS) * Math.PI * 2;
+  anchors.push({
+    ax: hp.x * SCALE,
+    ay: hp.y * SCALE,
+    phase: phase
+  });
+}
+
+var N = anchors.length;
+
+// Each anchor gets one quad (billboard)
+var posArr    = new Float32Array(N * 4 * 3);
+var uvArr     = new Float32Array(N * 4 * 2);
+var cornerArr = new Float32Array(N * 4 * 2);
+var phaseArr  = new Float32Array(N * 4);
+var idxArr    = new Uint32Array(N * 6);
+var CRN = [[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]];
+var UVC = [[0,0],[1,0],[1,1],[0,1]];
+
+for (var i = 0; i < N; i++) {
+  var a = anchors[i];
+  for (var v = 0; v < 4; v++) {
+    var vi = i*4+v;
+    // Position stored as anchor x,y; z will be animated in shader
+    posArr[vi*3]   = a.ax;
+    posArr[vi*3+1] = a.ay;
+    posArr[vi*3+2] = 0.0; // z computed in shader via sin(time+phase)*DEPTH
+    cornerArr[vi*2]   = CRN[v][0]*PW;
+    cornerArr[vi*2+1] = CRN[v][1]*PH;
+    uvArr[vi*2]   = UVC[v][0];
+    uvArr[vi*2+1] = UVC[v][1];
+    phaseArr[vi]  = a.phase;
+  }
+  var b=i*6, vb=i*4;
+  idxArr[b]=vb; idxArr[b+1]=vb+1; idxArr[b+2]=vb+2;
+  idxArr[b+3]=vb; idxArr[b+4]=vb+2; idxArr[b+5]=vb+3;
+}
+
+var geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+geo.setAttribute('uv',       new THREE.BufferAttribute(uvArr, 2));
+geo.setAttribute('corner',   new THREE.BufferAttribute(cornerArr, 2));
+geo.setAttribute('phase',    new THREE.BufferAttribute(phaseArr, 1));
+geo.setIndex(new THREE.BufferAttribute(idxArr, 1));
+
+// ── Shader: Z animated per particle, size scales with Z (near=big, far=small) ─
+var mat = new THREE.ShaderMaterial({
+  uniforms: {
+    map:        { value: tex },
+    time:       { value: 0.0 },
+    depth:      { value: DEPTH },
+    speed:      { value: ROTATION_SPEED },
+    camRight:   { value: new THREE.Vector3() },
+    camUp:      { value: new THREE.Vector3() },
+  },
+  vertexShader: `
+    attribute vec2 corner;
+    attribute float phase;
+    uniform vec3 camRight;
+    uniform vec3 camUp;
+    uniform float time;
+    uniform float depth;
+    uniform float speed;
+    varying vec2 vUv;
+    varying float vZ01;   // 0=back, 1=front
+    varying float vFade;  // fade out particles going around the very back
+
+    void main(){
+      vUv = uv;
+
+      // Animate Z: each particle cycles back→front→back continuously
+      float angle = time * speed + phase;
+      float zAnim = sin(angle) * depth;
+      vZ01 = (zAnim / depth) * 0.5 + 0.5; // remap to 0..1
+
+      // Fade: particles fully behind (sin < -0.6) start fading out
+      // so they seem to "disappear" going around the back
+      vFade = smoothstep(-1.0, -0.5, sin(angle));
+
+      // Scale: front particles slightly larger, back slightly smaller
+      float sizeScale = 0.6 + 0.4 * vZ01;
+
+      vec3 world = position + vec3(0.0, 0.0, zAnim);
+      world += camRight * corner.x * sizeScale + camUp * corner.y * sizeScale;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(world, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D map;
+    uniform float time;
+    varying vec2 vUv;
+    varying float vZ01;
+    varying float vFade;
+
+    void main(){
+      vec4 t = texture2D(map, vUv);
+      if(t.a < 0.04) discard;
+
+      // Front = bright pink-white, Back = deep rose, fading out
+      vec3 frontCol = vec3(1.0, 0.80, 0.86);
+      vec3 backCol  = vec3(0.75, 0.15, 0.35);
+      vec3 col = mix(backCol, frontCol, vZ01);
+
+      float alpha = t.a * vFade;
+      gl_FragColor = vec4(col * t.rgb + col * 0.2, alpha);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.NormalBlending,
+  side: THREE.DoubleSide,
+});
+
+var mesh = new THREE.Mesh(geo, mat);
+scene.add(mesh);
+
+// ── Soft glow behind the heart ────────────────────────────────────────────────
+var gc = document.createElement('canvas'); gc.width=gc.height=512;
+var gctx = gc.getContext('2d');
+var gr = gctx.createRadialGradient(256,256,0,256,256,256);
+gr.addColorStop(0,  'rgba(255,70,120,0.20)');
+gr.addColorStop(0.45,'rgba(200,30,80,0.07)');
+gr.addColorStop(1,  'rgba(0,0,0,0)');
+gctx.fillStyle=gr; gctx.fillRect(0,0,512,512);
+var glowSpr = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: new THREE.CanvasTexture(gc),
+  blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0.85
+}));
+glowSpr.scale.set(360, 360, 1);
+scene.add(glowSpr);
+
+// ── Resize ────────────────────────────────────────────────────────────────────
+window.addEventListener('resize', function(){
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ── Render loop ───────────────────────────────────────────────────────────────
+var clock = new THREE.Clock();
+var cR = new THREE.Vector3(), cU = new THREE.Vector3(), cF = new THREE.Vector3();
+
+function animate(){
+  requestAnimationFrame(animate);
+  var t = clock.getElapsedTime();
+  controls.update();
+  camera.matrixWorld.extractBasis(cR, cU, cF);
+  mat.uniforms.camRight.value.copy(cR);
+  mat.uniforms.camUp.value.copy(cU);
+  mat.uniforms.time.value = t;
+
+  // Subtle heartbeat — only scale XY, not Z (don't mess with depth animation)
+  var beat = 1.0 + Math.sin(t * 1.15) * 0.014;
+  mesh.scale.set(beat, beat, 1.0);
+
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+  </html>
